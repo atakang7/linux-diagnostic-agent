@@ -11,21 +11,34 @@ import (
 	"diagnostic-agent/internal/agent"
 )
 
-func main() {
-	hostAddr := os.Getenv("HOST_ADDR")
-	if hostAddr == "" {
-		hostAddr = "localhost:8081"
-	}
+// config holds the agent's environment-driven settings.
+type config struct {
+	hostAddr  string // HOST_ADDR: diagnostic client TCP listener
+	redisAddr string // REDIS_ADDR: Redis connection
+}
 
-	redisAddr := os.Getenv("REDIS_ADDR")
-	if redisAddr == "" {
-		redisAddr = "localhost:6379"
+func loadConfig() config {
+	return config{
+		hostAddr:  envOr("HOST_ADDR", "localhost:8081"),
+		redisAddr: envOr("REDIS_ADDR", "localhost:6379"),
 	}
+}
+
+// envOr returns the environment value for key, or fallback when it is empty.
+func envOr(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func main() {
+	cfg := loadConfig()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	a, err := agent.New(hostAddr, redisAddr)
+	a, err := agent.New(cfg.hostAddr, cfg.redisAddr)
 	if err != nil {
 		log.Fatalf("Failed to initialize agent: %v", err)
 	}
