@@ -3,14 +3,15 @@ package agent
 
 import (
 	"context"
-	logcollect "diagnostic-agent/internal/log"
-	"diagnostic-agent/internal/network"
-	"diagnostic-agent/internal/tunnel"
 	"encoding/json"
 	"fmt"
 	"log"
 	"sync"
 	"time"
+
+	logcollect "diagnostic-agent/internal/log"
+	"diagnostic-agent/internal/network"
+	"diagnostic-agent/internal/tunnel"
 )
 
 type Agent struct {
