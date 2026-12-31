@@ -1,4 +1,4 @@
-// internal/network/collector.go
+// internal/network/collect.go
 package network
 
 import (
@@ -6,15 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-redis/redis/v8"
 	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcap"
-	"github.com/shirou/gopsutil/v3/net"
 )
 
 const (
@@ -29,49 +26,6 @@ type Collector struct {
 	interfaces    []string
 	lastProcessed time.Time
 	statsInterval time.Duration
-}
-
-type NetworkMetrics struct {
-	Timestamp      time.Time        `json:"timestamp"`
-	Packets        []PacketInfo     `json:"packets"`
-	Connections    []ConnectionInfo `json:"connections"`
-	InterfaceStats []InterfaceStats `json:"interface_stats"`
-}
-
-type PacketInfo struct {
-	Timestamp   time.Time `json:"timestamp"`
-	Length      int       `json:"length"`
-	Protocol    string    `json:"protocol"`
-	SrcIP       string    `json:"src_ip"`
-	DstIP       string    `json:"dst_ip"`
-	SrcPort     uint16    `json:"src_port"`
-	DstPort     uint16    `json:"dst_port"`
-	TCPFlags    string    `json:"tcp_flags,omitempty"`
-	ICMPType    uint8     `json:"icmp_type,omitempty"`
-	PayloadSize int       `json:"payload_size"`
-}
-
-type ConnectionInfo struct {
-	Protocol    string `json:"protocol"`
-	LocalIP     string `json:"local_ip"`
-	LocalPort   uint32 `json:"local_port"`
-	RemoteIP    string `json:"remote_ip"`
-	RemotePort  uint32 `json:"remote_port"`
-	State       string `json:"state"`
-	PID         int32  `json:"pid"`
-	ProcessName string `json:"process_name,omitempty"`
-}
-
-type InterfaceStats struct {
-	Name        string `json:"name"`
-	BytesSent   uint64 `json:"bytes_sent"`
-	BytesRecv   uint64 `json:"bytes_recv"`
-	PacketsSent uint64 `json:"packets_sent"`
-	PacketsRecv uint64 `json:"packets_recv"`
-	ErrorsIn    uint64 `json:"errors_in"`
-	ErrorsOut   uint64 `json:"errors_out"`
-	DropIn      uint64 `json:"drop_in"`
-	DropOut     uint64 `json:"drop_out"`
 }
 
 func New(redisAddr string) (*Collector, error) {
@@ -163,60 +117,6 @@ func (c *Collector) capturePackets(ctx context.Context, iface string) {
 	}
 }
 
-func (c *Collector) processPacket(ctx context.Context, packet gopacket.Packet) error {
-	ipLayer := packet.Layer(layers.LayerTypeIPv4)
-	if ipLayer == nil {
-		return nil
-	}
-
-	ip, _ := ipLayer.(*layers.IPv4)
-	packetInfo := PacketInfo{
-		Timestamp: time.Now(),
-		Length:    len(packet.Data()),
-		Protocol:  ip.Protocol.String(),
-		SrcIP:     ip.SrcIP.String(),
-		DstIP:     ip.DstIP.String(),
-	}
-
-	// Set default payload size
-	packetInfo.PayloadSize = 0
-	if appLayer := packet.ApplicationLayer(); appLayer != nil {
-		packetInfo.PayloadSize = len(appLayer.Payload())
-	}
-
-	if tcpLayer := packet.Layer(layers.LayerTypeTCP); tcpLayer != nil {
-		tcp, _ := tcpLayer.(*layers.TCP)
-		packetInfo.SrcPort = uint16(tcp.SrcPort)
-		packetInfo.DstPort = uint16(tcp.DstPort)
-		packetInfo.TCPFlags = fmt.Sprintf("SYN:%t ACK:%t FIN:%t RST:%t",
-			tcp.SYN, tcp.ACK, tcp.FIN, tcp.RST)
-	}
-
-	if udpLayer := packet.Layer(layers.LayerTypeUDP); udpLayer != nil {
-		udp, _ := udpLayer.(*layers.UDP)
-		packetInfo.SrcPort = uint16(udp.SrcPort)
-		packetInfo.DstPort = uint16(udp.DstPort)
-	}
-
-	if icmpLayer := packet.Layer(layers.LayerTypeICMPv4); icmpLayer != nil {
-		icmp, _ := icmpLayer.(*layers.ICMPv4)
-		packetInfo.ICMPType = uint8(icmp.TypeCode >> 8)
-	}
-
-	data, err := json.Marshal(packetInfo)
-	if err != nil {
-		return fmt.Errorf("failed to marshal packet info: %w", err)
-	}
-
-	// Store raw packet in the packet queue
-	pipe := c.redisClient.Pipeline()
-	pipe.LPush(ctx, packetQueue, data)
-	pipe.LTrim(ctx, packetQueue, 0, maxQueueLength-1)
-	_, err = pipe.Exec(ctx)
-
-	return err
-}
-
 func (c *Collector) startBatchProcessor(ctx context.Context) {
 	log.Println("Starting batch processor...")
 	for {
@@ -298,93 +198,6 @@ func (c *Collector) processNextBatch(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
-	}
-}
-
-func (c *Collector) getConnections() ([]ConnectionInfo, error) {
-	conns, err := net.Connections("all")
-	if err != nil {
-		return nil, err
-	}
-
-	var connections []ConnectionInfo
-	for _, conn := range conns {
-		connections = append(connections, ConnectionInfo{
-			Protocol:   protocolToString(conn.Type),
-			LocalIP:    conn.Laddr.IP,
-			LocalPort:  uint32(conn.Laddr.Port),
-			RemoteIP:   conn.Raddr.IP,
-			RemotePort: uint32(conn.Raddr.Port),
-			State:      conn.Status,
-			PID:        conn.Pid,
-		})
-	}
-
-	return connections, nil
-}
-
-func (c *Collector) getInterfaceStats() ([]InterfaceStats, error) {
-	stats, err := net.IOCounters(true)
-	if err != nil {
-		return nil, err
-	}
-
-	var interfaceStats []InterfaceStats
-	for _, stat := range stats {
-		interfaceStats = append(interfaceStats, InterfaceStats{
-			Name:        stat.Name,
-			BytesSent:   stat.BytesSent,
-			BytesRecv:   stat.BytesRecv,
-			PacketsSent: stat.PacketsSent,
-			PacketsRecv: stat.PacketsRecv,
-			ErrorsIn:    stat.Errin,
-			ErrorsOut:   stat.Errout,
-			DropIn:      stat.Dropin,
-			DropOut:     stat.Dropout,
-		})
-	}
-
-	return interfaceStats, nil
-}
-
-func isNetworkInterface(name string) bool {
-	networkPrefixes := []string{
-		"eth", "en", "wl", "ww", "wlan", "veth", "docker",
-		"br-", "bond", "tun", "tap", "vmnet",
-	}
-
-	skipPrefixes := []string{
-		"bluetooth", "dbus", "lo", "ham", "vmnet",
-		"docker", "veth", "br-",
-	}
-
-	for _, prefix := range skipPrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return false
-		}
-	}
-
-	for _, prefix := range networkPrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-
-	return false
-}
-
-func protocolToString(p uint32) string {
-	switch p {
-	case 1:
-		return "tcp"
-	case 2:
-		return "udp"
-	case 3:
-		return "tcp6"
-	case 4:
-		return "udp6"
-	default:
-		return "unknown"
 	}
 }
 

@@ -14,36 +14,6 @@ import (
 	"diagnostic-agent/internal/tunnel"
 )
 
-type MessageType string
-
-const (
-	TypeMetrics   MessageType = "metrics"
-	TypeLogList   MessageType = "log_list"
-	TypeLogData   MessageType = "log_data"
-	TypeLogSearch MessageType = "log_search"
-	TypeCommand   MessageType = "command"
-)
-
-type Message struct {
-	Type    MessageType `json:"type"`
-	Payload interface{} `json:"payload"`
-}
-
-type LogSearchCommand struct {
-	Files    []string `json:"files"`
-	Keywords []string `json:"keywords"`
-}
-
-type AgentStats struct {
-	ActiveSearches    int64
-	CompletedSearches int64
-	FailedSearches    int64
-	MessagesSent      int64
-	BytesSent         int64
-	LastError         string
-	LastErrorTime     time.Time
-}
-
 type Agent struct {
 	networkCollector *network.Collector
 	logCollector     *logcollect.Collector
@@ -155,8 +125,7 @@ func (a *Agent) handleCommands(ctx context.Context) {
 					a.recordError(err)
 					continue
 				}
-				if len(cmd.Files) == 0 || len(cmd.Files) > 128 ||
-					len(cmd.Keywords) == 0 || len(cmd.Keywords) > 16 {
+				if err := logcollect.ValidateSearchRequest(cmd.request()); err != nil {
 					log.Printf("[AGENT] rejecting log search with invalid file/keyword count")
 					continue
 				}
@@ -180,12 +149,7 @@ func (a *Agent) handleSearchCommand(ctx context.Context, cmd LogSearchCommand) {
 			s.ActiveSearches--
 		})
 		log.Printf("[AGENT] searching %d files", len(cmd.Files))
-		req := logcollect.FileProcessRequest{
-			Files:    cmd.Files,
-			Keywords: cmd.Keywords,
-		}
-
-		if err := a.logCollector.ProcessFiles(ctx, req); err != nil {
+		if err := a.logCollector.ProcessFiles(ctx, cmd.request()); err != nil {
 			log.Printf("[AGENT][ERROR] File processing failed: %v", err)
 			a.recordError(err)
 			a.updateStats(func(s *AgentStats) {
@@ -209,16 +173,8 @@ func (a *Agent) handleNetworkMetrics(ctx context.Context) {
 				Type:    TypeMetrics,
 				Payload: metrics,
 			}
-			if err := a.tunnel.Send(msg); err != nil {
-				log.Printf("[AGENT][ERROR] Failed to send network metrics: %v", err)
-				a.recordError(err)
-			} else {
-				if data, err := json.Marshal(metrics); err == nil {
-					a.updateStats(func(s *AgentStats) {
-						s.MessagesSent++
-						s.BytesSent += int64(len(data))
-					})
-				}
+			if a.sendMessage(msg, "network metrics") == nil {
+				a.recordSent(metrics)
 			}
 		}
 	}
@@ -237,10 +193,7 @@ func (a *Agent) handleLogs(ctx context.Context) {
 			Type:    TypeLogList,
 			Payload: files,
 		}
-		if err := a.tunnel.Send(msg); err != nil {
-			log.Printf("[AGENT][ERROR] Failed to send initial file list: %v", err)
-			a.recordError(err)
-		} else {
+		if a.sendMessage(msg, "initial file list") == nil {
 			a.updateStats(func(s *AgentStats) {
 				s.MessagesSent++
 			})
@@ -260,33 +213,7 @@ func (a *Agent) handleLogs(ctx context.Context) {
 				continue
 			}
 
-			msg := Message{
-				Type:    TypeLogData,
-				Payload: logEntries,
-			}
-
-			// Try to send with exponential backoff
-			maxRetries := 3
-			for attempt := 0; attempt < maxRetries; attempt++ {
-				if err := a.tunnel.Send(msg); err != nil {
-					if attempt == maxRetries-1 {
-						log.Printf("[AGENT][ERROR] Failed to send log entries after %d attempts: %v", maxRetries, err)
-						a.recordError(err)
-						break
-					}
-					backoff := time.Duration(1<<attempt) * time.Second
-					time.Sleep(backoff)
-					continue
-				}
-
-				if data, err := json.Marshal(logEntries); err == nil {
-					a.updateStats(func(s *AgentStats) {
-						s.MessagesSent++
-						s.BytesSent += int64(len(data))
-					})
-				}
-				break
-			}
+			a.sendLogEntries(logEntries)
 
 		case <-discoverTicker.C:
 			files := a.logCollector.GetDiscoveredFiles()
@@ -294,22 +221,55 @@ func (a *Agent) handleLogs(ctx context.Context) {
 				Type:    TypeLogList,
 				Payload: files,
 			}
-			if err := a.tunnel.Send(msg); err != nil {
-				log.Printf("[AGENT][ERROR] Failed to send file list update: %v", err)
-				a.recordError(err)
-			} else {
-				if data, err := json.Marshal(files); err == nil {
-					a.updateStats(func(s *AgentStats) {
-						s.MessagesSent++
-						s.BytesSent += int64(len(data))
-					})
-				}
+			if a.sendMessage(msg, "file list update") == nil {
+				a.recordSent(files)
 			}
+			a.logStats()
+		}
+	}
+}
 
-			// Log periodic stats
-			stats := a.GetStats()
-			collectorStats := a.logCollector.GetStats()
-			log.Printf(`[AGENT] Stats:
+// sendLogEntries delivers a batch of search results, retrying with
+// exponential backoff.
+func (a *Agent) sendLogEntries(logEntries []logcollect.LogEntry) {
+	msg := Message{
+		Type:    TypeLogData,
+		Payload: logEntries,
+	}
+
+	const maxRetries = 3
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		if err := a.tunnel.Send(msg); err != nil {
+			if attempt == maxRetries-1 {
+				log.Printf("[AGENT][ERROR] Failed to send log entries after %d attempts: %v", maxRetries, err)
+				a.recordError(err)
+				break
+			}
+			backoff := time.Duration(1<<attempt) * time.Second
+			time.Sleep(backoff)
+			continue
+		}
+
+		a.recordSent(logEntries)
+		break
+	}
+}
+
+// sendMessage sends msg over the tunnel, logging and recording a failure.
+func (a *Agent) sendMessage(msg Message, what string) error {
+	if err := a.tunnel.Send(msg); err != nil {
+		log.Printf("[AGENT][ERROR] Failed to send %s: %v", what, err)
+		a.recordError(err)
+		return err
+	}
+	return nil
+}
+
+// logStats prints agent and log collector counters.
+func (a *Agent) logStats() {
+	stats := a.GetStats()
+	collectorStats := a.logCollector.GetStats()
+	log.Printf(`[AGENT] Stats:
 				Active Searches: %d
 				Completed Searches: %d
 				Failed Searches: %d
@@ -318,35 +278,13 @@ func (a *Agent) handleLogs(ctx context.Context) {
 				Processed Lines: %d
 				Buffered Batches: %d
 				Delivered Batches: %d`,
-				stats.ActiveSearches,
-				stats.CompletedSearches,
-				stats.FailedSearches,
-				stats.MessagesSent,
-				stats.BytesSent,
-				collectorStats.ProcessedLines,
-				collectorStats.BufferedBatches,
-				collectorStats.DeliveredBatches,
-			)
-		}
-	}
-}
-
-// Stats management
-func (a *Agent) updateStats(updater func(*AgentStats)) {
-	a.statsMutex.Lock()
-	defer a.statsMutex.Unlock()
-	updater(&a.stats)
-}
-
-func (a *Agent) recordError(err error) {
-	a.statsMutex.Lock()
-	defer a.statsMutex.Unlock()
-	a.stats.LastError = err.Error()
-	a.stats.LastErrorTime = time.Now()
-}
-
-func (a *Agent) GetStats() AgentStats {
-	a.statsMutex.RLock()
-	defer a.statsMutex.RUnlock()
-	return a.stats
+		stats.ActiveSearches,
+		stats.CompletedSearches,
+		stats.FailedSearches,
+		stats.MessagesSent,
+		stats.BytesSent,
+		collectorStats.ProcessedLines,
+		collectorStats.BufferedBatches,
+		collectorStats.DeliveredBatches,
+	)
 }
